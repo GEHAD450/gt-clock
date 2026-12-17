@@ -1,0 +1,94 @@
+name: Clock for the posting robot
+
+# GitHub's own timer (on: schedule) is best effort: it can be hours late or stay silent. This clock keeps the robot's
+# time. Every round reads times.json (wake-up times in Saudi time, nothing else) and waits in an environment whose
+# timer holds the job (no machine runs meanwhile), then starts the next round. When a wake-up time has come it starts
+# the robot in the private repository gt-poster, which decides by itself what is due: a start too many does nothing.
+# One chain at a time: a new round replaces a waiting one, so a run by hand or GitHub's late timer can only repair it.
+on:
+  workflow_dispatch:
+    inputs:
+      after:
+        description: 'Set by the clock itself: when the previous round looked (seconds)'
+        required: false
+        default: ''
+      fire:
+        description: 'Start the robot now, once (it publishes only what is due)'
+        type: boolean
+        default: false
+      rehearse:
+        description: 'A short round to see that the chain goes on: wait-1, wait-5 …'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths: ['times.json', '.github/workflows/clock.yml', 'scripts/next-wake.mjs']
+  schedule:
+    - cron: '23 */2 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: clock
+  cancel-in-progress: true
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      wait: ${{ inputs.rehearse || steps.next.outputs.wait }}
+      looked: ${{ steps.next.outputs.looked }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: next
+        env:
+          AFTER: ${{ inputs.after }}
+        run: node scripts/next-wake.mjs
+      - name: start the robot
+        if: steps.next.outputs.fire == 'true' || inputs.fire
+        env:
+          GH_TOKEN: ${{ secrets.ROBOT_KEY }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh workflow run post.yml --repo GEHAD450/gt-poster --ref main -f piece=auto; then echo "The robot was started."; exit 0; fi
+            sleep 15
+          done
+          echo "::error::The robot could not be started; its own timer is the second chance."
+          exit 1
+      # GitHub switches a public repository's timer off after 60 days without activity: one line a week keeps it on
+      - name: heartbeat
+        if: always()
+        run: |
+          last=$(cat heartbeat.txt 2>/dev/null || echo 2000-01-01)
+          if [ $(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 )) -ge 7 ]; then
+            date -u +%F > heartbeat.txt
+            git config user.name "gt-clock"
+            git config user.email "gt-clock@users.noreply.github.com"
+            git add heartbeat.txt
+            git commit -m "heartbeat $(date -u +%F)" && git push origin HEAD:main || echo "heartbeat not pushed"
+          fi
+
+  hold:
+    needs: look
+    if: ${{ always() && needs.look.outputs.wait != '' }}
+    runs-on: ubuntu-latest
+    environment: ${{ needs.look.outputs.wait }}
+    steps:
+      # an environment without its timer would make the rounds race: stop then
+      - env:
+          ROOM: ${{ needs.look.outputs.wait }}
+          LOOKED: ${{ needs.look.outputs.looked }}
+        run: |
+          waited=$(( $(date +%s) - LOOKED ))
+          echo "Waited $waited seconds of ${ROOM#wait-} minutes."
+          test "$waited" -ge $(( ${ROOM#wait-} * 50 ))
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh workflow run clock.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f after="${{ needs.look.outputs.looked }}"; then exit 0; fi
+            sleep 20
+          done
+          exit 1
