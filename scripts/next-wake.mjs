@@ -19,8 +19,11 @@ function wakes(date) {
   return list.map((hm) => Date.parse(`${date}T${hm}:00${T.tz}`));
 }
 
+// one-off wake-ups outside the year's times ("YYYY-MM-DD HH:MM", Saudi time), e.g. a few extra reels
+const once = (T.once || []).map((s) => Date.parse(`${s.replace(' ', 'T')}:00${T.tz}`)).filter((w) => !Number.isNaN(w));
+
 const today = saudiDay(now);
-const all = [-1, 0, 1, 2].flatMap((k) => wakes(addDays(today, k))).sort((a, b) => a - b);
+const all = [-1, 0, 1, 2].flatMap((k) => wakes(addDays(today, k))).concat(once).sort((a, b) => a - b);
 const fire = all.some((w) => w > after && w <= now);
 let next = all.find((w) => w > now);
 if (!next && today < T.first) next = wakes(T.first)[0];       // before the year: wait for its first wake-up
